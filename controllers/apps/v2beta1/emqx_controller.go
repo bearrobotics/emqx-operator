@@ -197,31 +197,36 @@ func newRequester(ctx context.Context, k8sClient client.Client, instance *appsv2
 	})
 
 	// A core that hangs, or sits on a NotReady node, stays Running but loses
-	// its Ready condition. Asking it for node status fails every reconcile, so
-	// prefer a Ready core and use a merely Running one only when none is Ready.
-	var target *corev1.Pod
+	// its Ready condition, so Ready cores go first. Reads fail over down the
+	// list, since a core can also stop answering while still Ready. Not-Ready
+	// cores stay as a last resort: Ready needs the on-serving gate, which only
+	// a successful read can set.
+	var ready, notReady []innerReq.RequesterInterface
 	for i := range podList.Items {
 		pod := &podList.Items[i]
 		if pod.GetDeletionTimestamp() != nil || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
 			continue
 		}
+		r := &innerReq.Requester{
+			Schema:   schema,
+			Host:     net.JoinHostPort(pod.Status.PodIP, port),
+			Username: username,
+			Password: password,
+		}
 		if isPodReady(pod) {
-			target = pod
-			break
-		}
-		if target == nil {
-			target = pod
+			ready = append(ready, r)
+		} else {
+			notReady = append(notReady, r)
 		}
 	}
-	if target == nil {
+	candidates := append(ready, notReady...)
+	switch len(candidates) {
+	case 0:
 		return nil, nil
+	case 1:
+		return candidates[0], nil
 	}
-	return &innerReq.Requester{
-		Schema:   schema,
-		Host:     net.JoinHostPort(target.Status.PodIP, port),
-		Username: username,
-		Password: password,
-	}, nil
+	return &innerReq.FailoverRequester{Requesters: candidates}, nil
 }
 
 func isPodReady(pod *corev1.Pod) bool {

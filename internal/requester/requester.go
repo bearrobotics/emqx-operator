@@ -5,9 +5,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 
 	emperror "emperror.dev/errors"
 )
+
+// requestTimeout bounds every management API call. Without it a core that
+// accepts the connection but never answers blocks the reconcile forever.
+var requestTimeout = 15 * time.Second
 
 type HeaderOpt struct {
 	Key   string
@@ -93,7 +98,7 @@ func (requester *Requester) Request(method string, url url.URL, body []byte, hea
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig.InsecureSkipVerify = true
-	httpClient := http.Client{Transport: tr}
+	httpClient := http.Client{Transport: tr, Timeout: requestTimeout}
 	resp, err = httpClient.Do(req)
 	if err != nil {
 		return nil, nil, emperror.Wrap(err, "failed to request API")
@@ -105,6 +110,35 @@ func (requester *Requester) Request(method string, url url.URL, body []byte, hea
 		return resp, nil, emperror.Wrap(err, "failed to read response body")
 	}
 	return resp, body, nil
+}
+
+// FailoverRequester sends reads to each requester in order until one answers.
+// Writes go only to the first, so a write that timed out is never repeated
+// against another node.
+type FailoverRequester struct {
+	Requesters []RequesterInterface
+}
+
+func (f *FailoverRequester) GetURL(path string, query ...string) url.URL {
+	return f.Requesters[0].GetURL(path, query...)
+}
+func (f *FailoverRequester) GetHost() string     { return f.Requesters[0].GetHost() }
+func (f *FailoverRequester) GetUsername() string { return f.Requesters[0].GetUsername() }
+func (f *FailoverRequester) GetPassword() string { return f.Requesters[0].GetPassword() }
+
+func (f *FailoverRequester) Request(method string, url url.URL, body []byte, header http.Header) (resp *http.Response, respBody []byte, err error) {
+	if method != http.MethodGet {
+		return f.Requesters[0].Request(method, url, body, header)
+	}
+	for _, r := range f.Requesters {
+		target := url
+		target.Host = r.GetHost()
+		resp, respBody, err = r.Request(method, target, body, header)
+		if err == nil {
+			return resp, respBody, nil
+		}
+	}
+	return resp, respBody, err
 }
 
 // Mock

@@ -114,29 +114,63 @@ func TestNewRequesterSkipsCoreThatIsNotReady(t *testing.T) {
 }
 
 func TestUpdateStatusKeepsNodesWhenAPIFails(t *testing.T) {
-	instance := unreachableCoreInstance()
-	instance.Status.ReplicantNodes = []appsv2beta1.EMQXNode{{Node: "emqx@10.0.1.1", NodeStatus: "running", Role: "replicant"}}
-	instance.Status.ReplicantNodesStatus.ReadyReplicas = 6
-	instance.Status.CoreNodesStatus.ReadyReplicas = 3
-
-	recorder := record.NewFakeRecorder(1)
-	u := &updateStatus{
-		EMQXReconciler: &EMQXReconciler{
-			Handler:       &handler.Handler{Client: fake.NewClientBuilder().WithScheme(unreachableCoreScheme(t)).Build()},
-			EventRecorder: recorder,
-		},
-	}
-	requester := &innerReq.FakeRequester{
+	failingRequester := &innerReq.FakeRequester{
 		ReqFunc: func(string, url.URL, []byte, http.Header) (*http.Response, []byte, error) {
 			return nil, nil, errors.New("dial tcp 10.0.0.1:18083: i/o timeout")
 		},
 	}
+	newInstance := func() *appsv2beta1.EMQX {
+		instance := unreachableCoreInstance()
+		instance.Status.ReplicantNodes = []appsv2beta1.EMQXNode{{Node: "emqx@10.0.1.1", NodeStatus: "running", Role: "replicant"}}
+		instance.Status.ReplicantNodesStatus.ReadyReplicas = 6
+		instance.Status.ReplicantNodesStatus.UpdateRevision = "rs1"
+		instance.Status.ReplicantNodesStatus.CurrentRevision = "rs1"
+		instance.Status.CoreNodesStatus.ReadyReplicas = 3
+		instance.Status.SetCondition(metav1.Condition{Type: appsv2beta1.Ready, Status: metav1.ConditionTrue, Reason: appsv2beta1.Ready})
+		return instance
+	}
+	replicaSet := func(instance *appsv2beta1.EMQX, ready int32) *appsv1.ReplicaSet {
+		labels := appsv2beta1.CloneAndAddLabel(appsv2beta1.DefaultReplicantLabels(instance), appsv2beta1.LabelsPodTemplateHashKey, "rs1")
+		return &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "emqx-replicant-rs1", Namespace: instance.Namespace, Labels: labels, UID: "rs1"},
+			Status:     appsv1.ReplicaSetStatus{Replicas: 6, ReadyReplicas: ready},
+		}
+	}
 
-	result := u.reconcile(context.Background(), logr.Discard(), instance, requester)
+	for _, tc := range []struct {
+		name      string
+		readyPods int32
+		wantReady bool
+	}{
+		{name: "replica set unchanged", readyPods: 6, wantReady: true},
+		{name: "replica set lost a pod", readyPods: 5, wantReady: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := newInstance()
+			k8sClient := fake.NewClientBuilder().
+				WithScheme(unreachableCoreScheme(t)).
+				WithObjects(seed, replicaSet(seed, tc.readyPods)).
+				Build()
+			instance := &appsv2beta1.EMQX{}
+			require.NoError(t, k8sClient.Get(context.Background(), client.ObjectKeyFromObject(seed), instance))
+			recorder := record.NewFakeRecorder(1)
+			u := &updateStatus{
+				EMQXReconciler: &EMQXReconciler{
+					Handler:       &handler.Handler{Client: k8sClient},
+					EventRecorder: recorder,
+				},
+			}
 
-	assert.NoError(t, result.err)
-	assert.Equal(t, int32(6), instance.Status.ReplicantNodesStatus.ReadyReplicas)
-	assert.Equal(t, int32(3), instance.Status.CoreNodesStatus.ReadyReplicas)
-	assert.Len(t, instance.Status.ReplicantNodes, 1)
-	assert.Contains(t, <-recorder.Events, "FailedToGetNodeStatuses")
+			result := u.reconcile(context.Background(), logr.Discard(), instance, failingRequester)
+
+			require.NoError(t, result.err)
+			assert.Contains(t, <-recorder.Events, "FailedToGetNodeStatuses")
+			// The node snapshot survives, so the listener selector stays on the replicants.
+			assert.Equal(t, int32(6), instance.Status.ReplicantNodesStatus.ReadyReplicas)
+			assert.Equal(t, int32(3), instance.Status.CoreNodesStatus.ReadyReplicas)
+			assert.Len(t, instance.Status.ReplicantNodes, 1)
+			// Readiness still steps down on what Kubernetes reports.
+			assert.Equal(t, tc.wantReady, instance.Status.IsConditionTrue(appsv2beta1.Ready))
+		})
+	}
 }
