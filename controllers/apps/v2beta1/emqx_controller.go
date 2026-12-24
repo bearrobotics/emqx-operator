@@ -196,18 +196,41 @@ func newRequester(ctx context.Context, k8sClient client.Client, instance *appsv2
 		return podList.Items[i].CreationTimestamp.Before(&podList.Items[j].CreationTimestamp)
 	})
 
-	for _, pod := range podList.Items {
-		if pod.GetDeletionTimestamp() == nil && pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" {
-			return &innerReq.Requester{
-				Schema:   schema,
-				Host:     net.JoinHostPort(pod.Status.PodIP, port),
-				Username: username,
-				Password: password,
-			}, nil
+	// A core that hangs, or sits on a NotReady node, stays Running but loses
+	// its Ready condition. Asking it for node status fails every reconcile, so
+	// prefer a Ready core and use a merely Running one only when none is Ready.
+	var target *corev1.Pod
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.GetDeletionTimestamp() != nil || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
+			continue
+		}
+		if isPodReady(pod) {
+			target = pod
+			break
+		}
+		if target == nil {
+			target = pod
 		}
 	}
+	if target == nil {
+		return nil, nil
+	}
+	return &innerReq.Requester{
+		Schema:   schema,
+		Host:     net.JoinHostPort(target.Status.PodIP, port),
+		Username: username,
+		Password: password,
+	}, nil
+}
 
-	return nil, nil
+func isPodReady(pod *corev1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func getBootstrapAPIKey(ctx context.Context, client client.Client, instance *appsv2beta1.EMQX) (username, password string, err error) {

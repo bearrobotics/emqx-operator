@@ -83,6 +83,10 @@ func (u *updateStatus) reconcile(ctx context.Context, logger logr.Logger, instan
 	coreNodes, replNodes, err := u.getEMQXNodes(ctx, instance, r)
 	if err != nil {
 		u.EventRecorder.Event(instance, corev1.EventTypeWarning, "FailedToGetNodeStatuses", err.Error())
+		// Keep the last known node status. Writing an empty list here reads as
+		// zero ready replicants, which moves the listener Service to the cores
+		// and marks every pod not serving until the API answers again.
+		return subResult{}
 	}
 
 	instance.Status.CoreNodes = coreNodes
