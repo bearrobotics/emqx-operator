@@ -83,6 +83,18 @@ func (u *updateStatus) reconcile(ctx context.Context, logger logr.Logger, instan
 	coreNodes, replNodes, err := u.getEMQXNodes(ctx, instance, r)
 	if err != nil {
 		u.EventRecorder.Event(instance, corev1.EventTypeWarning, "FailedToGetNodeStatuses", err.Error())
+		// Keep the last known node status. Writing an empty list here reads as
+		// zero ready replicants, which moves the listener Service to the cores
+		// and marks every pod not serving until the API answers again.
+		// From Ready the status machine only steps down, on StatefulSet and
+		// ReplicaSet counts; other states could step up on stale node counts.
+		if last := instance.Status.GetLastTrueCondition(); last != nil && last.Type == appsv2beta1.Ready {
+			newEMQXStatusMachine(u.Client, instance).NextStatus(ctx)
+		}
+		if err := u.Client.Status().Update(ctx, instance); err != nil {
+			return subResult{err: emperror.Wrap(err, "failed to update status")}
+		}
+		return subResult{}
 	}
 
 	instance.Status.CoreNodes = coreNodes

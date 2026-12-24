@@ -196,18 +196,46 @@ func newRequester(ctx context.Context, k8sClient client.Client, instance *appsv2
 		return podList.Items[i].CreationTimestamp.Before(&podList.Items[j].CreationTimestamp)
 	})
 
-	for _, pod := range podList.Items {
-		if pod.GetDeletionTimestamp() == nil && pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" {
-			return &innerReq.Requester{
-				Schema:   schema,
-				Host:     net.JoinHostPort(pod.Status.PodIP, port),
-				Username: username,
-				Password: password,
-			}, nil
+	// A core that hangs, or sits on a NotReady node, stays Running but loses
+	// its Ready condition, so Ready cores go first. Reads fail over down the
+	// list, since a core can also stop answering while still Ready. Not-Ready
+	// cores stay as a last resort: Ready needs the on-serving gate, which only
+	// a successful read can set.
+	var ready, notReady []innerReq.RequesterInterface
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.GetDeletionTimestamp() != nil || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
+			continue
+		}
+		r := &innerReq.Requester{
+			Schema:   schema,
+			Host:     net.JoinHostPort(pod.Status.PodIP, port),
+			Username: username,
+			Password: password,
+		}
+		if isPodReady(pod) {
+			ready = append(ready, r)
+		} else {
+			notReady = append(notReady, r)
 		}
 	}
+	candidates := append(ready, notReady...)
+	switch len(candidates) {
+	case 0:
+		return nil, nil
+	case 1:
+		return candidates[0], nil
+	}
+	return &innerReq.FailoverRequester{Requesters: candidates}, nil
+}
 
-	return nil, nil
+func isPodReady(pod *corev1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func getBootstrapAPIKey(ctx context.Context, client client.Client, instance *appsv2beta1.EMQX) (username, password string, err error) {
