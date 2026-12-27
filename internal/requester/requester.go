@@ -2,7 +2,9 @@ package requester
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -112,9 +114,9 @@ func (requester *Requester) Request(method string, url url.URL, body []byte, hea
 	return resp, body, nil
 }
 
-// FailoverRequester sends reads to each requester in order until one answers.
-// Writes go only to the first, so a write that timed out is never repeated
-// against another node.
+// FailoverRequester tries each requester in order. A read moves on when a node
+// does not answer or answers 5xx. A write moves on only when the connection was
+// never made, so a write a node may have received is never sent twice.
 type FailoverRequester struct {
 	Requesters []RequesterInterface
 }
@@ -127,18 +129,25 @@ func (f *FailoverRequester) GetUsername() string { return f.Requesters[0].GetUse
 func (f *FailoverRequester) GetPassword() string { return f.Requesters[0].GetPassword() }
 
 func (f *FailoverRequester) Request(method string, url url.URL, body []byte, header http.Header) (resp *http.Response, respBody []byte, err error) {
-	if method != http.MethodGet {
-		return f.Requesters[0].Request(method, url, body, header)
-	}
 	for _, r := range f.Requesters {
 		target := url
+		target.Scheme = ""
 		target.Host = r.GetHost()
 		resp, respBody, err = r.Request(method, target, body, header)
-		if err == nil {
-			return resp, respBody, nil
+		if method == http.MethodGet {
+			if err == nil && resp.StatusCode < http.StatusInternalServerError {
+				return resp, respBody, nil
+			}
+		} else if !isDialError(err) {
+			return resp, respBody, err
 		}
 	}
 	return resp, respBody, err
+}
+
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
 // Mock
