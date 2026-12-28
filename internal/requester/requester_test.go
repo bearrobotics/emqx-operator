@@ -127,6 +127,7 @@ func TestFailoverRequesterWriteMovesOnOnlyWhenNeverConnected(t *testing.T) {
 	resp, _, err := f.Request(http.MethodPut, f.GetURL("api/v5/configs"), nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	server.Close()
 	assert.Equal(t, []string{http.MethodPut}, got)
 
 	var calls []string
@@ -137,4 +138,27 @@ func TestFailoverRequesterWriteMovesOnOnlyWhenNeverConnected(t *testing.T) {
 	_, _, err = f.Request(http.MethodPut, f.GetURL("api/v5/configs"), nil, nil)
 	assert.Error(t, err)
 	assert.Equal(t, []string{"PUT core-0:18083"}, calls, "a write that may have landed is not repeated")
+}
+
+func TestFailoverRequesterWriteMovesOnFromDialTimeout(t *testing.T) {
+	savedReq, savedDial := requestTimeout, dialTimeout
+	requestTimeout, dialTimeout = 2*time.Second, 200*time.Millisecond
+	t.Cleanup(func() { requestTimeout, dialTimeout = savedReq, savedDial })
+
+	var got []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method)
+	}))
+	t.Cleanup(server.Close)
+
+	f := &FailoverRequester{Requesters: []RequesterInterface{
+		// TEST-NET-1 (RFC 5737) is never routed, so the connect hangs like a dead node's pod IP.
+		&Requester{Host: "192.0.2.1:18083"},
+		&Requester{Host: strings.TrimPrefix(server.URL, "http://")},
+	}}
+	resp, _, err := f.Request(http.MethodPut, f.GetURL("api/v5/configs"), nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	server.Close()
+	assert.Equal(t, []string{http.MethodPut}, got)
 }

@@ -16,6 +16,10 @@ import (
 // accepts the connection but never answers blocks the reconcile forever.
 var requestTimeout = 15 * time.Second
 
+// dialTimeout stays below requestTimeout so an unreachable node fails as a dial
+// error, which is what lets a write move on to the next node.
+var dialTimeout = 5 * time.Second
+
 type HeaderOpt struct {
 	Key   string
 	Value string
@@ -100,6 +104,7 @@ func (requester *Requester) Request(method string, url url.URL, body []byte, hea
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig.InsecureSkipVerify = true
+	tr.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
 	httpClient := http.Client{Transport: tr, Timeout: requestTimeout}
 	resp, err = httpClient.Do(req)
 	if err != nil {
